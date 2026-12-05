@@ -18,6 +18,8 @@ PROTECTED_BODY_KEYS = {
     "tool_choice",
     "prompt",
     "store",
+    "stream",
+    "background",
     "search_parameters",
     "web_search_options",
     "enable_search",
@@ -80,7 +82,7 @@ def isolated_provider(provider, effort):
         # Gemini key rotation replaces its client; use and close an owned instance.
         return provider_class(config, deepcopy(provider.provider_settings)), True
 
-    # AstrBot 4.29.4 reads these parameters from provider_config, not text_chat kwargs.
+    # AstrBot reads these parameters from provider_config, not text_chat kwargs.
     request_provider = copy(provider)
     request_provider.provider_config = config
     request_provider.api_keys = list(provider.api_keys)
@@ -117,7 +119,13 @@ async def interpret(
     finally:
         if owned:
             await request_provider.terminate()
-    text = response.completion_text
-    if not isinstance(text, str) or not text.strip():
+    text = getattr(response, "completion_text", None)
+    if (
+        getattr(response, "role", "assistant") != "assistant"
+        or getattr(response, "is_chunk", False)
+        or getattr(response, "tools_call_name", None)
+        or not isinstance(text, str)
+        or not text.strip()
+    ):
         raise ModelConfigError("模型未返回解读正文，请检查模型及推理等级设置后重试。")
     return text.strip()

@@ -5,10 +5,10 @@ desc: |
   支持直接报数或粘贴排盘文字，本地核对本卦、互卦、变卦与动爻，结合《灵签详解》64 卦知识库生成解读。
   「起卦」沿用当前聊天模型、人设与上下文；「完整起卦」（别名「解卦」）独立输出排盘、命中的原文与分层解读。两种方式都支持用「问卦」沿用本卦模式连续追问。
   支持独立模型供应商与推理等级配置、单用户和单群每日限额与管理员豁免，清理解读回复中的常见 Markdown 标记。
-version: "0.2.1"
+version: "0.2.2"
 author: zariba
 repo: https://github.com/timeance/Astrbot_plugin_meihua
-astrbot_version: ">=4.29.4,<5"
+astrbot_version: ">=4.30.3,<5"
 social_link: https://github.com/timeance
 tags:
   - 梅花易数

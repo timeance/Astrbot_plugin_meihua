@@ -1,5 +1,33 @@
 # 验证记录
 
+## 验证环境恢复复测 - 2026-12-05
+
+- 固定宿主仍为 AstrBot `v4.30.3`，commit `4942cf36c7f00f369486e58caff35780250d9b9f`。本次使用 PSF 发布的 Python 3.12.10 NuGet 包，已核对仓库 SHA512 与可执行文件的 PSF Authenticode 签名，验证入口复用既有依赖。
+- 当前工作树目录名称含大写字母，而部分测试按小写包名导入。首次启动漏设原记录中的 `PYTHONCASEOK=1`，在导入阶段产生 4 个错误。补齐同样的 Windows 环境设置后，完整 unittest 为 66 项通过、退出码 0，耗时 6.432 秒。
+- 将当前 25 个跟踪文件逐字节复制到规范小写目录 `astrbot_plugin_meihua`，清除 `PYTHONCASEOK` 与 `PYTHONPATH`，连续三次执行 README 的完整 unittest 命令。每次均为 66 项通过、退出码 0，耗时分别为 5.991、5.684、5.775 秒。运行代码和测试与原工作树一致，README 已补充测试目录的命名要求。
+- 本次复测未再出现 `WinError 145`。历史临时目录清理错误的根因仍未确定，原失败记录与下文的连接、句柄调查结果继续保留。
+
+## 0.2.2 修复复核 - 2026-12-05
+
+- 基线为 AstrBot `v4.30.3`，commit `4942cf36c7f00f369486e58caff35780250d9b9f`，Python 3.12.16。共享环境通过 `PYTHONPATH` 加载固定宿主源码。
+- 普通模式复用独立模式已有的扣额结算逻辑。SQLite 工作线程运行期间取消时，先结算扣额并更新卦象，再传播取消。新增回归使用真实额度存储，覆盖两次取消后的扣额成功与超额拒绝，以及摘要发送失败后的提示和问卦续接。4 项相关定向测试通过。
+- 最后一次 `_plugin_id` 来源过滤与本次取消修复之后，重新通过 4 项真实宿主流程检查。使用宿主 `CommandFilter`、`ProcessStage`、`StarRequestSubStage`、`prepare_agent_input`、请求收集函数、`call_event_hook` 与 `MainAgentHooks.on_agent_done`，覆盖普通起卦、问卦、超额停止和关闭 AI。普通起卦场景同时核对带 `_plugin_id` 的显式请求及不匹配的请求对象均被忽略。模型执行、聊天人设历史工具和平台发送使用合成数据或替身。
+- 同一最终源码下重新通过 2 项 HTTP 请求体检查。运行宿主的 Chat Completions、Responses 供应商与 OpenAI SDK，通过 `MockTransport` 分别核对 `reasoning_effort=xhigh`、`reasoning.effort=xhigh`，以及独立请求的历史、人设、工具与先前 response ID 隔离。供应商原配置保持一致。
+- 恢复工作后，通过隔离 Python 3.12.16 入口执行 README 的 `python -B -m unittest discover -s tests -v`，66 项全部通过，耗时 9.182 秒，退出码为 0。命令未修改测试、加入跳过或重试清理。入口复用既有框架依赖，固定宿主源码由 `PYTHONPATH` 加载。
+- 此前多次全量为 65 项通过、1 项清理错误。`test_concurrent_requests_share_the_last_group_slot` 的额度断言通过，但 `TemporaryDirectory.cleanup` 报 `WinError 145`。单独复核该用例通过，额度测试独立运行 10 项通过。全量曾在 artifact 和仓库内临时目录复现错误，原失败日志继续保留。
+- 清理错误的后续诊断记录了 132 次 SQLite 连接与 132 次关闭。首次清理失败时已创建的 100 个连接均已关闭，目录枚举为空，仅有主线程。另一次仅在失败后采样的诊断中，GC 对象内没有连接或游标，当前进程可枚举的磁盘文件句柄中没有目标数据库或临时目录。
+- `quota.py` 原本已使用 `closing(sqlite3.connect(...))`，事务结束后显式关闭连接。外置检查保留真实连接引用，确认扣额成功、超额拒绝、事务异常三条路径均已关闭连接，无需 GC。三个生命周期检查及一个脱离插件的 SQLite 并发清理对照通过，对照包含五个独立临时目录样本。
+- 删除前后额外采集文件句柄的一次诊断全量为 66 项通过。该诊断改变清理时序，同一源码下仅在失败后采样仍复现错误。恢复后的标准入口通过同样未解释先前错误，现有证据不支持连接泄漏，具体根因仍未确认，`quota.py` 保持原实现。
+- Ruff 基础错误与导入检查通过，检查范围为 `main.py`、`llm.py`、`quota.py` 与 `tests`。本轮格式化范围为 `main.py` 和 `tests/test_plugin.py`。
+
+Windows 命令使用 `PYTHONCASEOK=1`、`PYTHONUTF8=1` 与 `PYTHONDONTWRITEBYTECODE=1`。恢复时旧环境的基础 Python 路径已失效，本次使用工作区中现有 Python 3.12.16 创建隔离入口，并通过 `.pth` 读取原框架环境的依赖。宿主运行数据由 `ASTRBOT_ROOT` 定向到独立验证目录。测试命令、源码摘要与原始结果保存在本次交付的 `meihua-*.log` 文件中，恢复后的全量记录为 `meihua-unittest-resume.log`。
+
+## 0.2.2 冻结记录 - 2026-12-04
+
+- 验证基线为 AstrBot `v4.30.3`（`4942cf36c7f00f369486e58caff35780250d9b9f`）和 Python 3.12.16。
+- 主代理冻结复核记录为 `pytest` 64 项及 59 个子测试通过。这是本次修复之前的结果，原取消用例覆盖独立模式。
+- 当时的四类宿主流程与两项 HTTP 请求体检查早于最后一次 `_plugin_id` 来源过滤修改。本次已在上述修复复核中重新执行六项检查。
+
 ## 0.2.1 - 2026-11-27
 
 - 56 项 unittest 通过。使用报告中的 `起卦 26 27 回撤半导体` 和后续 `问卦` 文本复现，验证原始排盘、知识原文、首次解读和成功追问均被带入，普通模式不依赖独立供应商配置。

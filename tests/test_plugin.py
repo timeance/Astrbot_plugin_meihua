@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from threading import Event as ThreadEvent
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -97,7 +98,6 @@ def stub_modules():
             "astrbot.api.star",
             "astrbot.core",
             "astrbot.core.star",
-            "astrbot.core.star.session_llm_manager",
             "astrbot.core.provider",
             "astrbot.core.provider.sources",
             "astrbot.core.provider.sources.openai_source",
@@ -111,15 +111,10 @@ def stub_modules():
     modules["astrbot.api.event"].filter = SimpleNamespace(
         command=lambda *args, **kwargs: lambda function: function,
         on_llm_request=lambda **kwargs: lambda function: function,
-        on_llm_response=lambda **kwargs: lambda function: function,
+        on_agent_done=lambda **kwargs: lambda function: function,
         on_decorating_result=lambda **kwargs: lambda function: function,
     )
     modules["astrbot.api.message_components"].Plain = Plain
-    modules[
-        "astrbot.core.star.session_llm_manager"
-    ].SessionServiceManager = SimpleNamespace(
-        should_process_llm_request=AsyncMock(return_value=True)
-    )
 
     class Star:
         def __init__(self, context):
@@ -219,9 +214,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.manager = SimpleNamespace(
             get_provider_by_id=AsyncMock(return_value=self.provider)
         )
-        self.chat_config = {"agent_runner": {"runner_type": "local"}}
+        self.chat_config = {"agent": {"runtime": "astrbot"}}
         self.context = SimpleNamespace(
-            provider_manager=self.manager, get_config=lambda **kwargs: self.chat_config
+            provider_manager=self.manager,
+            get_config=lambda **kwargs: self.chat_config,
+            get_using_provider_async=AsyncMock(return_value=None),
         )
         self.plugin = self.main.MeihuaPlugin(
             self.context,
@@ -252,7 +249,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             reasoning_content="HIDDEN",
         )
         fields.update(overrides)
-        await self.plugin.save_native_answer(event, SimpleNamespace(**fields))
+        await self.plugin.on_native_done(
+            event,
+            SimpleNamespace(run_end_reason="completed"),
+            SimpleNamespace(**fields),
+        )
 
     async def test_multiline_command_full_references_and_no_history(self):
         event = Event("完整起卦 占问: 合成测试事项\n本卦: 水泽节\n变卦: 坎为水")
@@ -288,9 +289,12 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_clipboard_command_cleans_markdown_before_splitting(self):
         event = Event("完整起卦 " + CLIPBOARD_SAMPLE)
         answer = "### 分层解读\n\n**本卦**：" + "保留正文。" * 500 + "\n\n1. 建议"
-        with patch.object(
-            self.main, "interpret", AsyncMock(return_value=answer)
-        ) as call:
+
+        async def long_interpret(*args, before_request):
+            await before_request()
+            return answer
+
+        with patch.object(self.main, "interpret", side_effect=long_interpret) as call:
             await self.plugin.full_qigua(event)
         self.assertTrue(event.stopped)
         self.assertTrue(event.call_llm)
@@ -712,19 +716,195 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         original = Event("起卦 26 27 新事项")
         await self.dispatch_native(original)
         await self.finish_native(original, "首次错误", role="err")
-        first = Event("问卦 失败的补充背景")
-        request = await self.dispatch_native(first)
-        self.assertIn('"首次解读": ""', request.prompt)
-        for fields in (
-            {"role": "err"},
-            {"is_chunk": True},
-            {"tools_call_name": ["tool"]},
+        for answer, fields in (
+            ("不应保存的内容", {"role": "err"}),
+            ("不应保存的内容", {"is_chunk": True}),
+            ("不应保存的内容", {"tools_call_name": ["tool"]}),
+            ("", {}),
         ):
-            await self.finish_native(first, "不应保存的内容", **fields)
-        await self.finish_native(first, "")
+            first = Event("问卦 失败的补充背景")
+            request = await self.dispatch_native(first)
+            self.assertIn('"首次解读": ""', request.prompt)
+            await self.finish_native(first, answer, **fields)
         second = await self.dispatch_native(Event("问卦 再试一次"))
         for text in ("首次错误", "失败的补充背景", "不应保存的内容"):
             self.assertNotIn(text, second.prompt)
+
+    async def test_native_done_only_saves_completed_final_response(self):
+        for reason in ("completed", "error", "cancelled", "max_steps", None):
+            with self.subTest(reason=reason):
+                event = Event("起卦 11 12")
+                await self.dispatch_native(event)
+                response = SimpleNamespace(
+                    role="assistant",
+                    is_chunk=False,
+                    tools_call_name=[],
+                    completion_text="最终合成解读",
+                )
+                with self.assertLogs("meihua-test", level="INFO") as captured:
+                    await self.plugin.on_native_done(
+                        event,
+                        SimpleNamespace(run_end_reason=reason, run_error="SECRET"),
+                        response,
+                    )
+                session = self.plugin.sessions[self.main.session_key(event)]
+                self.assertEqual(
+                    session.initial_answer,
+                    "最终合成解读" if reason == "completed" else "",
+                )
+                self.assertIsNone(event.get_extra(self.main.NATIVE_TURN))
+                self.assertNotIn("SECRET", str(captured.output))
+                await self.plugin.on_native_done(
+                    event, SimpleNamespace(run_end_reason="completed"), response
+                )
+
+    async def test_native_late_result_uses_original_session_key(self):
+        event = Event("起卦 11 12 原会话")
+        await self.dispatch_native(event)
+        key = self.main.session_key(event)
+        other = Event("起卦 26 27 其他会话", origin="test:GroupMessage:group-2")
+        await self.dispatch_native(other)
+        event.unified_msg_origin = other.unified_msg_origin
+        await self.finish_native(event, "原会话回答")
+        self.assertEqual(self.plugin.sessions[key].initial_answer, "原会话回答")
+        self.assertEqual(
+            self.plugin.sessions[self.main.session_key(other)].initial_answer, ""
+        )
+
+    async def test_cancelled_independent_request_keeps_chart_and_consumed_quota(self):
+        self.plugin.config["daily_user_limit"] = 1
+        entered = asyncio.Event()
+
+        async def slow_interpret(*args, before_request=None):
+            await before_request()
+            entered.set()
+            await asyncio.Event().wait()
+
+        event = Event("完整起卦 11 12 取消后保留")
+        with patch.object(self.main, "interpret", side_effect=slow_interpret):
+            task = asyncio.create_task(self.plugin.full_qigua(event))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        session = self.plugin.sessions[self.main.session_key(event)]
+        self.assertIn("取消后保留", session.reading.model_input)
+        self.assertEqual(session.initial_answer, "")
+        self.assertEqual(session.turns, [])
+        denied = Event("问卦 取消仍计次")
+        await self.plugin.wengua(denied)
+        self.assertIn("上限", "".join(denied.sent))
+
+    async def test_cancellation_during_quota_commit_keeps_admitted_chart(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_consume(event):
+            entered.set()
+            await release.wait()
+
+        event = Event("完整起卦 11 12 额度写入中取消")
+        with patch.object(self.plugin, "consume_quota", side_effect=slow_consume):
+            task = asyncio.create_task(self.plugin.full_qigua(event))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        session = self.plugin.sessions[self.main.session_key(event)]
+        self.assertIn("额度写入中取消", session.reading.model_input)
+        self.assertFalse(self.provider.calls)
+
+    async def test_native_cancellation_waits_for_quota_commit_before_replacing_chart(
+        self,
+    ):
+        for denied in (False, True):
+            with self.subTest(denied=denied):
+                sender = "cancelled-native-" + str(denied)
+                previous = Event("完整起卦 11 12 旧卦", sender=sender)
+                await self.plugin.full_qigua(previous)
+                session = self.plugin.sessions[self.main.session_key(previous)]
+                old_reading = session.reading
+                old_answer = session.initial_answer
+                limit = 1 if denied else 2
+                self.plugin.config["daily_user_limit"] = limit
+                event = Event("起卦 26 27 新卦", sender=sender)
+                await self.plugin.qigua(event)
+                request = SimpleNamespace(prompt="original")
+                event.set_extra("provider_request", request)
+                entered, release = ThreadEvent(), ThreadEvent()
+                consume = self.plugin.quota.consume
+
+                def delayed_consume(**kwargs):
+                    entered.set()
+                    if not release.wait(timeout=5):
+                        raise TimeoutError("test quota worker was not released")
+                    consume(**kwargs)
+
+                with patch.object(self.plugin.quota, "consume", delayed_consume):
+                    task = asyncio.create_task(
+                        self.plugin.on_native_request(event, request)
+                    )
+                    try:
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        task.cancel()
+                        await asyncio.sleep(0)
+                    finally:
+                        release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertFalse(session.lock.locked())
+                self.assertEqual(request.prompt, "original")
+                self.assertIsNone(event.get_extra(self.main.NATIVE_ACCEPTED))
+                self.assertFalse(event.sent)
+                if denied:
+                    self.assertIs(session.reading, old_reading)
+                    self.assertEqual(session.initial_answer, old_answer)
+                    self.assertEqual(session.mode, "independent")
+                else:
+                    self.assertIn("新卦", session.reading.model_input)
+                    self.assertEqual(session.initial_answer, "")
+                    self.assertEqual(session.turns, [])
+                    self.assertEqual(session.mode, "native")
+                with self.assertRaises(self.main.QuotaExceeded):
+                    await self.plugin.consume_quota(event)
+
+    async def test_native_summary_failure_keeps_chart_and_reports_followup(self):
+        event = Event("起卦 26 27 摘要发送失败")
+        event.send = AsyncMock(side_effect=[RuntimeError("SECRET"), None])
+        await self.dispatch_native(event)
+        session = self.plugin.sessions[self.main.session_key(event)]
+        self.assertIn("摘要发送失败", session.reading.model_input)
+        self.assertEqual(session.mode, "native")
+        self.assertEqual(session.initial_answer, "")
+        self.assertTrue(event.stopped)
+        self.assertTrue(event.call_llm)
+        self.assertIsNone(event.get_extra(self.main.NATIVE_ACCEPTED))
+        message = event.send.call_args.args[0]
+        self.assertIn("当前卦象已保存", message)
+        self.assertIn("问卦", message)
+        self.assertNotIn("SECRET", message)
+        request = await self.dispatch_native(Event("问卦 继续解读"))
+        self.assertIn("摘要发送失败", request.prompt)
+        self.assertIn("继续解读", request.prompt)
+
+    async def test_platform_send_failure_does_not_undo_saved_model_answer(self):
+        event = Event("完整起卦 11 12")
+        event.send = AsyncMock(side_effect=RuntimeError("SECRET"))
+        with self.assertLogs("meihua-test", level="INFO") as captured:
+            with self.assertRaises(RuntimeError):
+                await self.plugin.full_qigua(event)
+        session = self.plugin.sessions[self.main.session_key(event)]
+        self.assertEqual(session.initial_answer, self.provider.answer)
+        logs = str(captured.output)
+        self.assertIn("reason=completed", logs)
+        self.assertIn("status=saved", logs)
+        self.assertIn("status=error parts=0", logs)
+        self.assertNotIn("SECRET", logs)
 
     async def test_native_followup_quota_charges_once_and_denial_preserves_history(
         self,
@@ -752,7 +932,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatch_native(original)
         with patch.object(self.plugin, "consume_quota", AsyncMock()) as consume:
             for config in (
-                {"agent_runner": {"runner_type": "dify"}},
+                {"agent": {"runtime": "dify"}},
                 {"provider_settings": {"enable": False}},
             ):
                 self.chat_config.clear()
@@ -804,10 +984,13 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             await self.plugin.on_native_request(ordinary, request)
             event = Event("起卦 11 12")
             await self.plugin.qigua(event)
-            event.set_extra("provider_request", SimpleNamespace(prompt="other"))
+            explicit = SimpleNamespace(prompt="other", _plugin_id="other-plugin")
+            event.set_extra("provider_request", explicit)
             await self.plugin.on_native_request(event, request)
+            await self.plugin.on_native_request(event, explicit)
             consume.assert_not_awaited()
         self.assertEqual(request.prompt, "untouched")
+        self.assertEqual(explicit.prompt, "other")
         self.assertFalse(ordinary.sent)
         self.assertFalse(event.sent)
         self.assertIsNotNone(event.get_extra(self.main.NATIVE_PENDING))
@@ -837,26 +1020,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             invalid = Event("起卦 占问:没有数字和卦象")
             await self.plugin.qigua(invalid)
             self.assertIn("补充报数", "".join(invalid.sent))
-            self.chat_config["agent_runner"] = {"runner_type": "dify"}
+            self.chat_config["agent"] = {"runtime": "dify"}
             unsupported = Event("起卦 11 12")
             await self.plugin.qigua(unsupported)
             self.assertIn("完整起卦", "".join(unsupported.sent))
-            self.chat_config["agent_runner"] = {"runner_type": "local"}
+            self.chat_config["agent"] = {"runtime": "astrbot"}
             self.chat_config["provider_settings"] = {"enable": False}
             disabled = Event("起卦 11 12")
             await self.plugin.qigua(disabled)
             self.assertIn("已完成排盘校验", "".join(disabled.sent))
             self.assertIn("采用规则", "".join(disabled.sent))
-            self.chat_config["provider_settings"]["enable"] = True
-            session_disabled = Event("起卦 11 12")
-            with patch.object(
-                self.main.SessionServiceManager,
-                "should_process_llm_request",
-                AsyncMock(return_value=False),
-            ):
-                await self.plugin.qigua(session_disabled)
-            self.assertIn("已完成排盘校验", "".join(session_disabled.sent))
-            for event in (invalid, unsupported, disabled, session_disabled):
+            self.assertIn("已完成排盘校验", "".join(disabled.sent))
+            for event in (invalid, unsupported, disabled):
                 self.assertTrue(event.stopped)
                 self.assertTrue(event.call_llm)
                 self.assertIsNone(event.get_extra(self.main.NATIVE_PENDING))
@@ -877,6 +1052,54 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.llm.PROTECTED_BODY_KEYS.intersection(extra))
         self.assertNotIn("reasoning", extra)
         self.assertIn("messages", self.provider.provider_config["custom_extra_body"])
+
+    async def test_independent_provider_falls_back_to_each_events_umo(self):
+        self.plugin.config["provider_id"] = ""
+        first = Event("完整起卦 11 12")
+        second = Event("完整起卦 26 27", origin="test:GroupMessage:group-2")
+        second_provider = FakeProvider()
+        providers = {
+            first.unified_msg_origin: self.provider,
+            second.unified_msg_origin: second_provider,
+        }
+        self.context.get_using_provider_async.side_effect = lambda umo: providers[umo]
+
+        await self.plugin.full_qigua(first)
+        await self.plugin.full_qigua(second)
+
+        self.manager.get_provider_by_id.assert_not_awaited()
+        for provider in providers.values():
+            self.assertEqual(len(provider.calls), 1)
+            request, config = provider.calls[0]
+            self.assertEqual(request["contexts"], [])
+            self.assertIsNone(request["session_id"])
+            self.assertIsNone(request["func_tool"])
+            self.assertEqual(config["custom_extra_body"]["reasoning_effort"], "xhigh")
+
+    async def test_default_effort_preserves_provider_thinking_configuration(self):
+        extra = self.provider.provider_config["custom_extra_body"]
+        extra.update(reasoning={"effort": "medium", "summary": "auto"})
+        before = deepcopy(self.provider.provider_config)
+        await self.llm.interpret(self.provider, "default", "rules", "new")
+        self.assertEqual(self.provider.calls[-1][1]["custom_extra_body"], extra)
+        self.assertEqual(self.provider.provider_config, before)
+
+    async def test_independent_nonfinal_or_error_response_is_rejected(self):
+        for fields in (
+            {"role": "err"},
+            {"is_chunk": True},
+            {"tools_call_name": ["tool"]},
+        ):
+            with self.subTest(fields=fields):
+                response = SimpleNamespace(completion_text="未完成的正文", **fields)
+                request = SimpleNamespace(text_chat=AsyncMock(return_value=response))
+                with patch.object(
+                    self.llm, "isolated_provider", return_value=(request, False)
+                ):
+                    with self.assertRaises(self.llm.ModelConfigError):
+                        await self.llm.interpret(
+                            self.provider, "default", "rules", "new"
+                        )
 
     async def test_provider_default_and_unsupported_custom_effort(self):
         other = SimpleNamespace(
@@ -902,6 +1125,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                             "gm_native_search": True,
                             "gm_native_coderunner": True,
                             "gm_url_context": True,
+                            "anth_thinking_config": {
+                                "type": "adaptive",
+                                "effort": "high",
+                            },
+                            "gm_thinking_config": {"budget": 1024},
                             "custom_extra_body": {
                                 "system": "OLD",
                                 "messages": ["OLD"],
@@ -931,6 +1159,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(original.provider_config, before)
                     self.assertEqual(original.client.api_key, "synthetic-key")
                     self.assertEqual(request.provider_config["custom_extra_body"], {})
+                    for key in ("anth_thinking_config", "gm_thinking_config"):
+                        self.assertEqual(request.provider_config[key], before[key])
                     self.assertFalse(
                         any(
                             request.provider_config[flag]
