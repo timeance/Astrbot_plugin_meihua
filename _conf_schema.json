@@ -4,7 +4,7 @@
     "type": "string",
     "default": "",
     "_special": "select_provider",
-    "hint": "用于「完整起卦」「解卦」及其后续「问卦」。普通「起卦」及其后续「问卦」使用当前会话的聊天模型与人设。"
+    "hint": "用于「完整起卦」「解卦」及其后续「问卦」。留空时使用当前会话选中的聊天模型。"
   },
   "reasoning_effort": {
     "description": "独立解卦推理等级",

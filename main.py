@@ -5,12 +5,12 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, StarTools, register
-from astrbot.core.star.session_llm_manager import SessionServiceManager
 
 from .core import InputError, PreparedReading, prepare_reading
 from .formatting import plain_text
@@ -71,7 +71,9 @@ class ReadingSession:
 @dataclass
 class NativeTurn:
     reading: PreparedReading
+    key: tuple[str, str, str]
     question: str = ""
+    started: float = field(default_factory=monotonic)
 
 
 def session_key(event: AstrMessageEvent) -> tuple[str, str, str]:
@@ -137,7 +139,7 @@ def split_message(text, limit=1800):
     "astrbot_plugin_meihua",
     "zariba",
     "梅花易数本地排盘校验、64 卦知识库解读与连续问卦",
-    "0.2.1",
+    "0.2.2",
 )
 class MeihuaPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -154,9 +156,9 @@ class MeihuaPlugin(Star):
         """起卦 <报数或排盘>，本地校验卦象后由当前聊天模型解读。"""
         body = command_body(event, "起卦", stop=False)
         try:
-            session_key(event)
+            key = session_key(event)
             reading = prepare_reading(body)
-            if not await self.native_chat_enabled(event):
+            if not self.native_chat_enabled(event):
                 stop_command(event)
                 await self.send_sections(
                     event,
@@ -172,34 +174,33 @@ class MeihuaPlugin(Star):
         else:
             # Sending here prevents AstrBot's default chat dispatch. Defer until
             # its request hook, after persona and conversation have been built.
-            event.set_extra(NATIVE_PENDING, NativeTurn(reading))
+            event.set_extra(NATIVE_PENDING, NativeTurn(reading, key))
             event.set_extra("enable_streaming", False)
             return
         stop_command(event)
         await self.send_sections(event, message)
 
-    async def native_chat_enabled(self, event: AstrMessageEvent) -> bool:
+    def native_chat_enabled(self, event: AstrMessageEvent) -> bool:
         config = self.context.get_config(umo=event.unified_msg_origin)
-        runner = config.get("agent_runner", {})
-        runner_type = (
-            runner.get("runner_type", "local") if isinstance(runner, dict) else runner
-        )
-        if runner_type not in (None, "local"):
+        if config.get("agent", {}).get("runtime", "astrbot") != "astrbot":
             raise InputError(
                 "普通起卦及其问卦需要 AstrBot 本地聊天流程，请改用「完整起卦」或「解卦」。"
             )
-        return config.get("provider_settings", {}).get(
-            "enable", True
-        ) and await SessionServiceManager.should_process_llm_request(event)
+        return config.get("provider_settings", {}).get("enable", True)
 
     @filter.on_llm_request(priority=-100)
     async def on_native_request(self, event: AstrMessageEvent, req):
         turn = event.get_extra(NATIVE_PENDING)
-        if turn is None or req is not event.get_extra("provider_request"):
+        if (
+            turn is None
+            or req is not event.get_extra("provider_request")
+            or getattr(req, "_plugin_id", None) is not None
+        ):
             return
         event.set_extra(NATIVE_PENDING, None)
+        admitted = False
         try:
-            session = self.sessions.setdefault(session_key(event), ReadingSession())
+            session = self.sessions.setdefault(turn.key, ReadingSession())
             async with session.lock:
                 if turn.question:
                     if session.mode != "native" or session.reading is not turn.reading:
@@ -207,37 +208,62 @@ class MeihuaPlugin(Star):
                     model_input = followup_input(session, turn.question)
                 else:
                     model_input = turn.reading.model_input
-                await self.consume_quota(event)
-                if not turn.question:
-                    session.reading = turn.reading
-                    session.mode = "native"
-                    session.initial_answer = ""
-                    session.turns.clear()
+
+                def remember_admission():
+                    nonlocal admitted
+                    admitted = True
+                    if not turn.question:
+                        session.reading = turn.reading
+                        session.mode = "native"
+                        session.initial_answer = ""
+                        session.turns.clear()
+
+                await self.admit_request(event, remember_admission)
                 req.prompt += "\n\n" + NATIVE_GUIDANCE
                 if turn.question:
                     req.prompt += "\n" + FOLLOWUP_RULES
                 req.prompt += "\n" + model_input
-                event.set_extra(NATIVE_ACCEPTED, True)
-                event.set_extra(NATIVE_TURN, turn)
                 if not turn.question:
                     await self.send_sections(event, turn.reading.summary)
+                event.set_extra(NATIVE_ACCEPTED, True)
+                event.set_extra(NATIVE_TURN, turn)
         except (InputError, QuotaExceeded, ModelConfigError) as exc:
             message = str(exc)
         except Exception as exc:
             logger.warning("梅花聊天准备失败 (%s)", type(exc).__name__)
-            message = "排盘资料未能交给聊天模型，请稍后重试。"
+            message = (
+                "排盘资料未能交给聊天模型，当前卦象已保存，可用「问卦」继续解读。"
+                if admitted and not turn.question
+                else "排盘资料未能交给聊天模型，请稍后重试。"
+            )
         else:
             return
         # Hook exceptions are swallowed by AstrBot; explicitly stop on denial.
         stop_command(event)
         await self.send_sections(event, message)
 
-    @filter.on_llm_response(priority=-100)
-    async def save_native_answer(self, event: AstrMessageEvent, response):
+    @filter.on_agent_done(priority=-100)
+    async def on_native_done(self, event: AstrMessageEvent, run_context, response):
         turn = event.get_extra(NATIVE_TURN)
+        if turn is None:
+            return
+        event.set_extra(NATIVE_TURN, None)
+        reason = run_context.run_end_reason
+        logger.info(
+            "梅花普通解读结束 reason=%s elapsed_ms=%d",
+            (
+                reason
+                if reason in {"completed", "error", "cancelled", "max_steps"}
+                else "unknown"
+            ),
+            int((monotonic() - turn.started) * 1000),
+        )
+        if reason == "completed":
+            await self.save_native_answer(turn, response)
+
+    async def save_native_answer(self, turn: NativeTurn, response):
         if (
-            turn is None
-            or response is None
+            response is None
             or response.role != "assistant"
             or response.is_chunk
             or response.tools_call_name
@@ -246,18 +272,19 @@ class MeihuaPlugin(Star):
         answer = plain_text(response.completion_text or "").strip()
         if not answer:
             return
-        event.set_extra(NATIVE_TURN, None)
-        session = self.sessions.get(session_key(event))
+        session = self.sessions.get(turn.key)
         if session is None:
             return
         async with session.lock:
             # A response from an earlier cast must never restore the old record.
             if session.mode != "native" or session.reading is not turn.reading:
+                logger.info("梅花普通解读保存 status=stale")
                 return
             if turn.question:
                 session.turns.append({"用户": turn.question, "解读": answer})
             else:
                 session.initial_answer = answer
+            logger.info("梅花普通解读保存 status=saved")
 
     @filter.on_decorating_result(priority=-100)
     async def clean_native_result(self, event: AstrMessageEvent):
@@ -289,14 +316,20 @@ class MeihuaPlugin(Star):
         session = self.sessions.setdefault(key, ReadingSession())
         # Keep replacement, follow-ups and message delivery ordered for this user.
         async with session.lock:
-            answer, success, requested = await self.model_reply(
-                event, reading.model_input
-            )
-            if requested or success:
+
+            def remember_reading():
+                # Admission consumes quota even if execution is later cancelled.
                 session.reading = reading
                 session.mode = "independent"
-                session.initial_answer = answer if success else ""
+                session.initial_answer = ""
                 session.turns.clear()
+
+            answer, success, admitted = await self.model_reply(
+                event, reading.model_input, on_admitted=remember_reading
+            )
+            if admitted:
+                session.initial_answer = answer if success else ""
+                logger.info("梅花独立解读保存 status=saved answer=%s", success)
                 await self.send_sections(
                     event, reading.summary, reading.references, answer
                 )
@@ -337,7 +370,7 @@ class MeihuaPlugin(Star):
                 return
             if session.mode == "native":
                 try:
-                    if not await self.native_chat_enabled(event):
+                    if not self.native_chat_enabled(event):
                         raise InputError(
                             "当前会话的 AI 功能已关闭，请开启后重试「问卦」。"
                         )
@@ -347,7 +380,9 @@ class MeihuaPlugin(Star):
                     logger.warning("梅花问卦准备失败 (%s)", type(exc).__name__)
                     message = "聊天配置读取失败，请管理员检查聊天设置后重试。"
                 else:
-                    event.set_extra(NATIVE_PENDING, NativeTurn(session.reading, body))
+                    event.set_extra(
+                        NATIVE_PENDING, NativeTurn(session.reading, key, body)
+                    )
                     event.set_extra("enable_streaming", False)
                     return
                 stop_command(event)
@@ -360,6 +395,7 @@ class MeihuaPlugin(Star):
             )
             if success:
                 session.turns.append({"用户": body, "解读": answer})
+                logger.info("梅花独立问卦保存 status=saved")
             await self.send_sections(event, answer)
 
     async def consume_quota(self, event: AstrMessageEvent):
@@ -395,25 +431,63 @@ class MeihuaPlugin(Star):
                 "额度记录暂不可用，未发起模型请求，请管理员检查插件数据目录。"
             ) from exc
 
+    async def admit_request(self, event: AstrMessageEvent, on_admitted):
+        # A SQLite worker can commit after its waiter is cancelled. Settle
+        # admission and remember the chart while still holding the session lock.
+        quota_task = asyncio.create_task(self.consume_quota(event))
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(quota_task)
+            except asyncio.CancelledError:
+                if quota_task.cancelled():
+                    raise
+                cancelled = True
+            except Exception:
+                if cancelled:
+                    raise asyncio.CancelledError from None
+                raise
+            else:
+                break
+        on_admitted()
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def model_reply(
-        self, event: AstrMessageEvent, model_input: str, *, followup: bool = False
+        self,
+        event: AstrMessageEvent,
+        model_input: str,
+        *,
+        followup: bool = False,
+        on_admitted=None,
     ):
-        provider_id = str(self.config.get("provider_id", "")).strip()
-        if not provider_id:
-            return "请先在梅花插件设置中选择模型供应商。", False, False
-        requested = False
+        provider_id = str(self.config.get("provider_id") or "").strip()
+        admitted = False
+        started = monotonic()
+        reason = "error"
 
         async def before_request():
-            nonlocal requested
-            await self.consume_quota(event)
-            requested = True
+            def remember_admission():
+                nonlocal admitted
+                admitted = True
+                if on_admitted is not None:
+                    on_admitted()
+
+            await self.admit_request(event, remember_admission)
 
         try:
-            provider = await self.context.provider_manager.get_provider_by_id(
-                provider_id
-            )
+            if provider_id:
+                provider = await self.context.provider_manager.get_provider_by_id(
+                    provider_id
+                )
+            else:
+                provider = await self.context.get_using_provider_async(
+                    umo=event.unified_msg_origin
+                )
             if provider is None or not callable(getattr(provider, "text_chat", None)):
-                raise ModelConfigError("所选模型供应商不可用，请在插件设置中重新选择。")
+                raise ModelConfigError(
+                    "没有可用的聊天模型，请检查当前会话或插件设置中的模型供应商。"
+                )
             answer = await asyncio.wait_for(
                 interpret(
                     provider,
@@ -425,27 +499,57 @@ class MeihuaPlugin(Star):
                 timeout=300,
             )
         except QuotaExceeded as exc:
+            reason = "quota_exceeded"
             answer = str(exc)
         except ModelConfigError as exc:
+            reason = "invalid_response" if admitted else "config_error"
             answer = "解读未完成：" + str(exc)
         except asyncio.TimeoutError:
+            reason = "timeout"
             answer = (
                 "解读请求超时。已保留当前卦象，请稍后用「问卦」重试。"
-                if requested
+                if admitted
                 else "请求准备超时，未替换卦象记录，请稍后重试原命令。"
             )
+        except asyncio.CancelledError:
+            reason = "cancelled"
+            raise
         except Exception as exc:
             # Provider exception strings can contain credentials or request bodies.
             logger.warning("梅花模型请求失败 (%s)", type(exc).__name__)
             answer = "模型调用失败，请检查供应商、模型和推理等级设置后重试。"
         else:
-            return answer, True, requested
-        return answer, False, requested
+            reason = "completed"
+            return answer, True, admitted
+        finally:
+            logger.info(
+                "梅花独立解读结束 reason=%s admitted=%s elapsed_ms=%d",
+                reason,
+                admitted,
+                int((monotonic() - started) * 1000),
+            )
+        return answer, False, admitted
 
     async def send_sections(self, event: AstrMessageEvent, *sections: str):
-        for section in sections:
-            for part in split_message(plain_text(section)):
-                await event.send(event.plain_result(part))
+        started = monotonic()
+        sent = 0
+        status = "error"
+        try:
+            for section in sections:
+                for part in split_message(plain_text(section)):
+                    await event.send(event.plain_result(part))
+                    sent += 1
+            status = "completed"
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            logger.info(
+                "梅花平台发送 status=%s parts=%d elapsed_ms=%d",
+                status,
+                sent,
+                int((monotonic() - started) * 1000),
+            )
 
     async def terminate(self):
         self.sessions.clear()
