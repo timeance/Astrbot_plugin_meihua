@@ -76,11 +76,17 @@ class NativeTurn:
     started: float = field(default_factory=monotonic)
 
 
+def bot_id(event: AstrMessageEvent) -> str:
+    if getattr(event, "get_platform_name", lambda: "")() == "qq_official":
+        return "qq_official"
+    return event.get_self_id()
+
+
 def session_key(event: AstrMessageEvent) -> tuple[str, str, str]:
     origin, sender = event.unified_msg_origin, event.get_sender_id()
     if not origin or not sender:
         raise InputError("无法识别当前会话或用户，请管理员检查消息适配器后重试。")
-    return origin, event.get_self_id(), sender
+    return origin, bot_id(event), sender
 
 
 def stop_command(event: AstrMessageEvent):
@@ -139,7 +145,7 @@ def split_message(text, limit=1800):
     "astrbot_plugin_meihua",
     "zariba",
     "梅花易数本地排盘校验、64 卦知识库解读与连续问卦",
-    "0.2.2",
+    "0.2.3",
 )
 class MeihuaPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -413,7 +419,7 @@ class MeihuaPlugin(Star):
             await asyncio.to_thread(
                 self.quota.consume,
                 platform=platform,
-                bot=event.get_self_id(),
+                bot=bot_id(event),
                 user=event.get_sender_id(),
                 group=event.get_group_id(),
                 user_limit=self.config.get("daily_user_limit", 0),

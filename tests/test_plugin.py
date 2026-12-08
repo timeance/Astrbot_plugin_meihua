@@ -286,6 +286,29 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(output.endswith("分层解读：合成测试正文"))
         self.assertNotIn("HIDDEN", output)
 
+    async def test_feishu_and_qq_official_followup_preserves_platform_scope(self):
+        for platform, bot, group, sender in (
+            ("lark", "ou_bot", "oc_group", "ou_user"),
+            ("qq_official", "qq_official", "A" * 32, "B" * 32),
+        ):
+            for private in (False, True):
+                origin = platform + (":FriendMessage:" + sender if private else ":GroupMessage:" + group)
+                with self.subTest(platform=platform, private=private):
+                    cast = Event("完整起卦 11 12", origin=origin, sender=sender, bot=bot)
+                    cast.get_platform_name = lambda: platform
+                    await self.plugin.full_qigua(cast)
+                    self.assertTrue(cast.sent)
+                    before = len(self.provider.calls)
+                    followup = Event("问卦 需要注意什么", origin=origin, sender=sender, bot=bot)
+                    followup.get_platform_name = lambda: platform
+                    if platform == "qq_official":
+                        followup.bot = "synthetic-bot-mentioned-id"
+                    await self.plugin.wengua(followup)
+                    self.assertEqual(len(self.provider.calls), before + 1)
+                    other = Event("问卦 合成背景", origin=origin, sender=sender + "_other", bot=bot)
+                    await self.plugin.wengua(other)
+                    self.assertIn("没有你的卦象记录", "".join(other.sent))
+
     async def test_clipboard_command_cleans_markdown_before_splitting(self):
         event = Event("完整起卦 " + CLIPBOARD_SAMPLE)
         answer = "### 分层解读\n\n**本卦**：" + "保留正文。" * 500 + "\n\n1. 建议"
